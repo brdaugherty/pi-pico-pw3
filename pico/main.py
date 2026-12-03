@@ -26,7 +26,7 @@ from machine import Pin, WDT
 from pimoroni import RGBLED
 
 import tedapi_query as tq
-from powerwall_api import Powerwall3Client, RateLimitError, AuthError
+from powerwall_api import Powerwall3Client, RateLimitError, AuthError, RequestAborted
 
 
 def load_saved_wifi():
@@ -108,7 +108,7 @@ view_mode = VIEW_FLOW
 
 BL_AUTO, BL_BRIGHT, BL_OFF = 0, 1, 2
 bl_mode = BL_AUTO
-last_input_ms = t_ms()
+last_input_ms = t_add(t_ms(), -2000)
 current_bl = -1.0
 
 latest = {
@@ -116,8 +116,8 @@ latest = {
     "batt_w": None, "solar_w": None, "load_w": None, "site_w": None,
     "grid_ok": None, "site_shutdown": None, "exp_lim_w": None, "time_str": "--:--",
 }
-comp_data = comp_last_ms = cd_until = comp_due = None
-comp_pending = status_is_err = False
+comp_data = comp_last_ms = cd_until = next_comp = next_dev = None
+_in_req = status_is_err = False
 status_msg = "BOOTING PW3..."
 consec_err = 0
 
@@ -435,7 +435,7 @@ def draw_batt_detail():
     ps = _shi(tm, 42.0, 50.0)
     draw_header("Battery & Thermal", _f1(tm, "--.-") + "C", _scol(ps))
     if c is None:
-        _txt(C_MUTED, "Polling PW3 vitals...", 92, 125)
+        _txt(C_MUTED, "Loading PW3 vitals...", 92, 125)
         return
     tn, sh = c["pack_temp_min"], c["shunt_temp"]
     dt = (tm - tn) if (tm is not None and tn is not None) else None
@@ -472,7 +472,7 @@ def draw_grid_detail():
     vab = c["ac_v_ab"] if c else None
     draw_header("Grid & AC Vitals", _f1(vab, "--.-") + "V", C_GREEN if latest["grid_ok"] is not False else C_RED)
     if c is None:
-        _txt(C_MUTED, "Polling PW3 vitals...", 92, 125)
+        _txt(C_MUTED, "Loading PW3 vitals...", 92, 125)
         return
     va, vb = c["ac_v_an"], c["ac_v_bn"]
     dv = abs(va - vb) if (va is not None and vb is not None) else None
@@ -522,7 +522,7 @@ def draw_strings_detail():
     hw = dc if (dc is not None and dc > 0.0) else acs
     draw_header("Solar Strings", "{:.2f}kW".format(hw / 1000.0) if hw is not None else "--.-kW", C_AMBER)
     if c is None:
-        _txt(C_MUTED, "Polling PW3 strings...", 88, 125)
+        _txt(C_MUTED, "Loading PW3 strings...", 88, 125)
         return
     dck = dc / 1000.0
     if acs is not None and dc >= 100.0 and acs >= 0.0:
@@ -555,24 +555,23 @@ def draw_strings_detail():
 def draw_ui():
     D.set_pen(C_BG)
     D.clear()
-    if view_mode == VIEW_SOC:
-        draw_chart(True)
-    elif view_mode == VIEW_GRID:
-        draw_chart(False)
-    elif view_mode == VIEW_FLOW:
-        draw_power_flow()
-    elif view_mode == VIEW_BATT_DETAIL:
-        draw_batt_detail()
-    elif view_mode == VIEW_GRID_DETAIL:
-        draw_grid_detail()
+    if view_mode < 2:
+        draw_chart(view_mode == 0)
     else:
-        draw_strings_detail()
+        (draw_power_flow, draw_batt_detail, draw_grid_detail, draw_strings_detail)[view_mode - 2]()
     draw_footer()
     D.update()
 
 
 _WERR = {-1: "WIFI FAIL (-1)", -2: "NO AP (-2)", -3: "BAD PWD (-3)", 0: "WIFI IDLE (0)", 1: "JOINING (1)", 2: "NO DHCP IP (2)"}
 _wtried = False
+
+
+def _set_pm(w, nm, fb):
+    try:
+        w.config(pm=getattr(network.WLAN, nm, fb))
+    except Exception:
+        pass
 
 
 def init_wifi(wdt=None):
@@ -586,10 +585,7 @@ def init_wifi(wdt=None):
         time.sleep_ms(300)
         if wdt:
             wdt()
-    try:
-        w.config(pm=getattr(network.WLAN, "PM_NONE", 0xA11140))
-    except Exception:
-        pass
+    _set_pm(w, "PM_NONE", 0xA11140)
     return w
 
 
@@ -606,10 +602,7 @@ def ensure_wifi(wlan, wdt, btn_cb=None):
             pass
         time.sleep_ms(300)
     _wtried = True
-    try:
-        wlan.config(pm=getattr(network.WLAN, "PM_NONE", 0xA11140))
-    except Exception:
-        pass
+    _set_pm(wlan, "PM_NONE", 0xA11140)
     print("WiFi: connecting to '{}'...".format(cfg.WIFI_SSID))
     wlan.connect(cfg.WIFI_SSID, cfg.WIFI_PASS)
     dl = t_add(t_ms(), 20000)
@@ -631,10 +624,7 @@ def ensure_wifi(wlan, wdt, btn_cb=None):
             return False
         time.sleep_ms(100)
     if cfg.WIFI_POWERSAVE:
-        try:
-            wlan.config(pm=getattr(network.WLAN, "PM_POWERSAVE", 0x000011))
-        except Exception:
-            pass
+        _set_pm(wlan, "PM_POWERSAVE", 0x000011)
     ip = wlan.ifconfig()[0]
     status_msg, status_is_err = "WIFI " + ip, False
     print("WiFi connected! IP:", ip)
@@ -643,7 +633,7 @@ def ensure_wifi(wlan, wdt, btn_cb=None):
 
 def main():
     global view_mode, bl_mode, last_input_ms, status_msg, status_is_err, consec_err
-    global comp_data, comp_last_ms, comp_pending, cd_until
+    global comp_data, comp_last_ms, next_comp, next_dev, cd_until
 
     print("Booting PW3...")
     set_backlight(cfg.BACKLIGHT_ACTIVE)
@@ -686,21 +676,23 @@ def main():
     gc.collect()
     print("Boot complete. Free RAM:", gc.mem_free(), "bytes")
 
-    next_poll = t_ms()
-    cfresh = min(15, cfg.POLL_INTERVAL_S) * 1000
+    dev_ms = cfg.POLL_INTERVAL_S * 1000
+    comp_ms = getattr(cfg, "DETAIL_POLL_S", 30) * 1000
+    next_dev = t_ms()
 
-    def _poll_btn(now):
-        global view_mode, bl_mode, last_input_ms, comp_pending, comp_due, _btn_q, _y_t0
-        if btns[3].value() == 0:
-            if _y_t0 is None:
-                _y_t0 = now
-            elif t_diff(now, _y_t0) >= 1500:
-                _btn_q &= ~8
+    def _poll_btn(now, allow_setup=True):
+        global view_mode, bl_mode, last_input_ms, next_comp, _btn_q, _y_t0, status_msg, status_is_err
+        if allow_setup:
+            if btns[3].value() == 0:
+                if _y_t0 is None:
+                    _y_t0 = now
+                elif t_diff(now, _y_t0) >= 1500:
+                    _btn_q &= ~8
+                    _y_t0 = None
+                    _enter_setup()
+                    return True
+            else:
                 _y_t0 = None
-                _enter_setup()
-                return True
-        else:
-            _y_t0 = None
         q = _btn_q & (7 if btns[3].value() == 0 else 15)
         if q:
             _btn_q &= ~q
@@ -717,115 +709,129 @@ def main():
                         view_mode = VIEW_STRINGS_DETAIL if view_mode == VIEW_FLOW else VIEW_FLOW
                     else:
                         bl_mode = (bl_mode + 1) % 3
-                    if is_detail_view() and (comp_last_ms is None or t_diff(now, comp_last_ms) >= cfresh):
-                        comp_pending, comp_due = True, t_add(now, 600)
-                    else:
-                        comp_pending = False
+                    if is_detail_view():
+                        if comp_data is None or comp_last_ms is None or t_diff(now, comp_last_ms) >= comp_ms:
+                            next_comp = t_add(now, 250)
+                            if not _in_req:
+                                status_msg = "LOADING..." if comp_data is None else "UPDATING..."
+                                status_is_err = False
+                        else:
+                            next_comp = t_add(comp_last_ms, comp_ms)
+                    elif not _in_req and status_msg in ("LOADING...", "UPDATING..."):
+                        status_msg = "OK (TEDAPI)" if latest["soc_pct"] is not None else "BOOTING PW3..."
             update_backlight(now)
             draw_ui()
             return True
         update_backlight(now)
         return False
 
-    def _run_vitals():
-        global comp_data, comp_last_ms, comp_pending, cd_until, status_msg, status_is_err, consec_err
-        gc.collect()
+    def _step():
+        if wdt:
+            wdt()
+        _poll_btn(t_ms(), False)
+
+    def _do_req(is_comp):
+        global comp_data, comp_last_ms, next_comp, next_dev, cd_until, status_msg, status_is_err, consec_err, _in_req
+        if not ensure_wifi(wlan, wdt, lambda n: _poll_btn(n, False)):
+            consec_err += 1
+            nxt = t_add(t_ms(), 15000)
+            if is_comp:
+                next_comp = nxt
+            else:
+                next_dev = nxt
+            update_led()
+            draw_ui()
+            return
+        if is_comp:
+            status_msg, status_is_err = ("LOADING..." if comp_data is None else "UPDATING..."), False
+            draw_ui()
+        elif status_msg == "BOOTING PW3..." or status_msg.startswith("WIFI "):
+            status_msg, status_is_err = "POLLING PW3...", False
+            draw_ui()
+        _in_req = True
+        delay = comp_ms if is_comp else dev_ms
         try:
-            c = client.poll_components(wdt_feed=wdt)
-            comp_data, c = c, None
             gc.collect()
-            comp_last_ms, comp_pending = t_ms(), False
-            if comp_data.get("time_str") and latest["time_str"] == "--:--":
-                latest["time_str"] = comp_data["time_str"]
-            status_msg, status_is_err = "OK (VITALS)", False
-            print("VITALS: DC={:.0f}W VAB={}V FREQ={}Hz TMAX={}C OOB={}/{} FREE={}B".format(
-                comp_data["strings_dc_w"], comp_data["ac_v_ab"], comp_data["ac_freq"],
-                comp_data["pack_temp_max"], comp_data["temp_oob"], comp_data["temp_oob_chg"], gc.mem_free()))
+            if is_comp:
+                c = client.poll_components(wdt_feed=_step, abort_cb=lambda: not is_detail_view())
+                comp_data, c = c, None
+                gc.collect()
+                comp_last_ms = t_ms()
+                if comp_data.get("time_str") and latest["time_str"] == "--:--":
+                    latest["time_str"] = comp_data["time_str"]
+                status_msg, status_is_err = "OK (VITALS)", False
+                print("VITALS: DC={:.0f}W VAB={}V FREQ={}Hz TMAX={}C OOB={}/{} FREE={}B".format(
+                    comp_data["strings_dc_w"], comp_data["ac_v_ab"], comp_data["ac_freq"],
+                    comp_data["pack_temp_max"], comp_data["temp_oob"], comp_data["temp_oob_chg"], gc.mem_free()))
+            else:
+                d = client.poll(wdt_feed=_step)
+                for k in ("soc_pct", "remaining_wh", "full_wh", "batt_w", "solar_w", "load_w", "site_w", "grid_ok", "site_shutdown", "exp_lim_w"):
+                    latest[k] = d[k]
+                if d["time_str"]:
+                    latest["time_str"] = d["time_str"]
+                d = None
+                gc.collect()
+                push_history(latest["soc_pct"], latest["batt_w"], latest["site_w"])
+                consec_err, cd_until = 0, None
+                status_msg, status_is_err = "OK (TEDAPI)", False
+                print("SOC={:.1f}% REM={:.2f}kWh BATT={}W SOLAR={}W EXPLIM={}W FREE={}B".format(
+                    latest["soc_pct"], latest["remaining_wh"] / 1000.0,
+                    latest["batt_w"], latest["solar_w"], latest["exp_lim_w"], gc.mem_free()))
+        except RequestAborted:
+            status_msg, status_is_err, delay = ("OK (TEDAPI)" if latest["soc_pct"] is not None else status_msg), False, None
         except RateLimitError as e:
             consec_err += 1
-            comp_pending = False
-            cd_until = t_add(t_ms(), cfg.RATE_LIMIT_COOLDOWN_S * 1000)
+            delay = cfg.RATE_LIMIT_COOLDOWN_S * 1000
+            cd_until = t_add(t_ms(), delay)
             status_msg, status_is_err = "429 COOLDOWN 5m", True
-            print("Vitals rate limited:", e)
+            print("Rate limited:", e)
         except AuthError as e:
             consec_err += 1
-            comp_pending = False
+            delay = 60000
             status_msg, status_is_err = "AUTH ERR: " + str(e), True
-            print("Vitals auth error:", e)
+            print("Auth error:", e)
         except Exception as e:
-            comp_pending = False
             gc.collect()
-            status_msg, status_is_err = "VITALS: " + str(e)[:14], True
-            print("Vitals poll error:", e, "FREE={}B".format(gc.mem_free()))
+            if is_comp:
+                delay = 15000
+                status_msg, status_is_err = "VITALS: " + str(e)[:14], True
+                print("Vitals err:", e, "FREE={}B".format(gc.mem_free()))
+            else:
+                consec_err += 1
+                delay = min(120, 10 * (1 << min(consec_err, 4))) * 1000
+                status_msg, status_is_err = "ERR: " + str(e)[:18], True
+                print("Poll err:", e, "FREE={}B".format(gc.mem_free()))
+        finally:
+            _in_req = False
+        nxt = None if delay is None else t_add(t_ms(), delay)
+        if is_comp:
+            next_comp = nxt
+        else:
+            next_dev = nxt
+        update_led()
+        if not _poll_btn(t_ms(), False):
+            draw_ui()
 
     while True:
         if wdt:
             wdt()
         now = t_ms()
-        _poll_btn(now)
+        _poll_btn(now, True)
         in_cd = cd_until is not None and t_diff(cd_until, now) > 0
-        if comp_pending and is_detail_view() and not in_cd and (comp_due is None or t_diff(now, comp_due) >= 0):
-            if ensure_wifi(wlan, wdt, _poll_btn):
-                status_msg, status_is_err = "POLLING VITALS...", False
-                draw_ui()
-                _run_vitals()
-                if cd_until is not None and t_diff(cd_until, t_ms()) > 0:
-                    next_poll = cd_until
-            else:
-                comp_pending = False
-            update_led()
-            if not _poll_btn(t_ms()):
-                draw_ui()
-        if t_diff(now, next_poll) >= 0:
-            if ensure_wifi(wlan, wdt, _poll_btn):
-                if status_msg == "BOOTING PW3..." or status_msg.startswith("WIFI "):
-                    status_msg, status_is_err = "POLLING PW3...", False
-                    draw_ui()
-                try:
-                    gc.collect()
-                    d = client.poll(wdt_feed=wdt)
-                    for k in ("soc_pct", "remaining_wh", "full_wh", "batt_w", "solar_w", "load_w", "site_w", "grid_ok", "site_shutdown", "exp_lim_w"):
-                        latest[k] = d[k]
-                    if d["time_str"]:
-                        latest["time_str"] = d["time_str"]
-                    d = None
-                    gc.collect()
-                    push_history(latest["soc_pct"], latest["batt_w"], latest["site_w"])
-                    consec_err, cd_until = 0, None
-                    status_msg, status_is_err = "OK (TEDAPI)", False
-                    delay = cfg.POLL_INTERVAL_S * 1000
-                    print("SOC={:.1f}% REM={:.2f}kWh BATT={}W SOLAR={}W EXPLIM={}W FREE={}B".format(
-                        latest["soc_pct"], latest["remaining_wh"] / 1000.0,
-                        latest["batt_w"], latest["solar_w"], latest["exp_lim_w"], gc.mem_free()))
-                    _poll_btn(t_ms())
-                    if is_detail_view():
-                        _run_vitals()
-                        if cd_until is not None and t_diff(cd_until, t_ms()) > 0:
-                            delay = cfg.RATE_LIMIT_COOLDOWN_S * 1000
-                except RateLimitError as e:
-                    consec_err += 1
-                    status_msg, status_is_err = "429 COOLDOWN 5m", True
-                    delay = cfg.RATE_LIMIT_COOLDOWN_S * 1000
-                    cd_until = t_add(t_ms(), delay)
-                    print("Rate limited:", e)
-                except AuthError as e:
-                    consec_err += 1
-                    status_msg, status_is_err = "AUTH ERR: " + str(e), True
-                    delay = 60000
-                    print("Auth error:", e)
-                except Exception as e:
-                    consec_err += 1
-                    gc.collect()
-                    status_msg, status_is_err = "ERR: " + str(e)[:18], True
-                    delay = min(120, 10 * (1 << min(consec_err, 4))) * 1000
-                    print("Poll error:", e, "FREE={}B".format(gc.mem_free()))
-            else:
-                consec_err += 1
-                delay = 15000
-            next_poll = t_add(t_ms(), delay)
-            update_led()
-            if not _poll_btn(t_ms()):
-                draw_ui()
+        if not in_cd:
+            idle = t_diff(now, last_input_ms)
+            dev_due = t_diff(now, next_dev) >= 0 and idle >= 1000
+            comp_due = is_detail_view() and next_comp is not None and t_diff(now, next_comp) >= 0 and idle >= 250
+            if comp_due and (comp_data is None or not dev_due):
+                _do_req(True)
+                t1 = t_ms()
+                if t_diff(next_dev, t_add(t1, 10000)) < 0:
+                    next_dev = t_add(t1, 10000)
+            elif dev_due:
+                _do_req(False)
+                t1 = t_ms()
+                if next_comp is not None and comp_data is not None and t_diff(next_comp, t_add(t1, 10000)) < 0:
+                    next_comp = t_add(t1, 10000)
         time.sleep_ms(20)
 
 

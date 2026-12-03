@@ -16,7 +16,8 @@ PW_PORT = 443                    # 443 for real Powerwall 3; 8443 for mock_power
 GW_PASSWORD = WIFI_PASS          # TEDAPI Basic Auth password (same as AP password)
 
 # --- Polling & Telemetry ---
-POLL_INTERVAL_S = 30             # 30-60s recommended (avoid <15s to prevent PW3 Wi-Fi/429 issues)
+POLL_INTERVAL_S = 30             # Summary poll interval (30-60s recommended; keeps 24h charts continuous)
+DETAIL_POLL_S = 30               # Detail view (ComponentsQuery) refresh interval while a detail screen is active
 SOCKET_TIMEOUT_S = 12            # RP2040 software TLS + PW3 response needs 8-12s headroom
 RATE_LIMIT_COOLDOWN_S = 300      # 5-minute cooldown if gateway returns HTTP 429/503
 SOC_SCALE_TO_APP = True          # True = Tesla App SoC ((raw - 5) / 0.95); False = raw physical SoC

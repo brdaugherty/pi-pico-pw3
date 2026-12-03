@@ -7,8 +7,10 @@
 import binascii
 import gc
 import io
+import select
 import socket
 import ssl
+import time
 
 try:
     import deflate
@@ -30,6 +32,92 @@ class RateLimitError(PowerwallError):
 
 class AuthError(PowerwallError):
     pass
+
+
+class RequestAborted(PowerwallError):
+    pass
+
+
+def _now_ms():
+    return time.ticks_ms() if hasattr(time, "ticks_ms") else int(time.monotonic() * 1000)
+
+
+def _elapsed_ms(now, start):
+    return time.ticks_diff(now, start) if hasattr(time, "ticks_diff") else (now - start)
+
+
+def _wait_sock(sock, ev, timeout_s, wdt_feed=None, abort_cb=None):
+    """Wait for socket readiness in 50ms slices so buttons/WDT stay responsive."""
+    if (ev & select.POLLIN) and hasattr(sock, "pending") and sock.pending() > 0:
+        return
+    poller = select.poll()
+    poller.register(sock, ev)
+    t0 = _now_ms()
+    lim_ms = int(timeout_s * 1000)
+    try:
+        while True:
+            if wdt_feed:
+                wdt_feed()
+            if abort_cb and abort_cb():
+                raise RequestAborted()
+            evts = poller.poll(50)
+            if evts:
+                flags = evts[0][1]
+                if (ev & select.POLLOUT) and (flags & (select.POLLERR | select.POLLHUP)):
+                    raise OSError(111)
+                return
+            if _elapsed_ms(_now_ms(), t0) >= lim_ms:
+                raise OSError(110)
+    finally:
+        try:
+            poller.unregister(sock)
+        except Exception:
+            pass
+
+
+_SSL_WANT_READ = getattr(ssl, "SSLWantReadError", ())
+
+
+class _NBStream:
+    """Wraps a non-blocking TLS socket to yield to wdt_feed every 50ms on WANT_READ."""
+
+    def __init__(self, tls_sock, wait_sock, timeout_s, wdt_feed=None):
+        self._s = tls_sock
+        self._w = wait_sock
+        self._lim = int(timeout_s * 1000)
+        self._cb = wdt_feed
+        self._r = tls_sock.read if hasattr(tls_sock, "read") else tls_sock.recv
+
+    def read(self, n):
+        t0 = _now_ms()
+        poller = None
+        try:
+            while True:
+                try:
+                    data = self._r(n)
+                except OSError as e:
+                    err = e.args[0] if e.args else 0
+                    if (_SSL_WANT_READ and isinstance(e, _SSL_WANT_READ)) or err in (11, 35):
+                        data = None
+                    else:
+                        raise
+                if data is not None:
+                    return data
+                if self._cb:
+                    self._cb()
+                rem = self._lim - _elapsed_ms(_now_ms(), t0)
+                if rem <= 0:
+                    raise OSError(110)
+                if poller is None:
+                    poller = select.poll()
+                    poller.register(self._w, select.POLLIN)
+                poller.poll(50 if rem > 50 else rem)
+        finally:
+            if poller is not None:
+                try:
+                    poller.unregister(self._w)
+                except Exception:
+                    pass
 
 
 def _pb_varint(v):
@@ -576,11 +664,13 @@ class Powerwall3Client:
 
     def _https_request(
         self, method, path, content_type=None, body_parts=None,
-        metrics=None, scanner_fn=None, wdt_feed=None,
+        metrics=None, scanner_fn=None, wdt_feed=None, abort_cb=None,
     ):
         gc.collect()
         if wdt_feed:
             wdt_feed()
+        if abort_cb and abort_cb():
+            raise RequestAborted()
         if scanner_fn is None:
             scanner_fn = _scan_stream_for_metrics
 
@@ -600,10 +690,19 @@ class Powerwall3Client:
         try:
             addr = socket.getaddrinfo(self.host, self.port)[0][-1]
             raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            raw_sock.setblocking(False)
+            try:
+                raw_sock.connect(addr)
+            except OSError as e:
+                err = e.args[0] if e.args else 0
+                if err not in (11, 114, 115, 119, 120):
+                    raise
+                _wait_sock(raw_sock, select.POLLOUT, self.timeout_s, wdt_feed, abort_cb)
             raw_sock.settimeout(self.timeout_s)
-            raw_sock.connect(addr)
             if wdt_feed:
                 wdt_feed()
+            if abort_cb and abort_cb():
+                raise RequestAborted()
 
             phase = "tls"
             tls_sock = _wrap_tls(raw_sock, self.host)
@@ -635,7 +734,10 @@ class Powerwall3Client:
                 wdt_feed()
 
             phase = "hdr"
-            sline = _read_line(tls_sock)
+            wsock = raw_sock if (not hasattr(raw_sock, "fileno") or raw_sock.fileno() >= 0) else tls_sock
+            wsock.setblocking(False)
+            rstream = _NBStream(tls_sock, wsock, self.timeout_s, wdt_feed)
+            sline = _read_line(rstream)
             if not sline:
                 raise PowerwallError("Empty HTTP response")
             sp = sline.split(None, 2)
@@ -644,7 +746,7 @@ class Powerwall3Client:
             status = int(sp[1])
 
             while True:
-                line = _read_line(tls_sock)
+                line = _read_line(rstream)
                 if not line or line in (b"\r\n", b"\n"):
                     break
                 if b":" in line:
@@ -652,6 +754,8 @@ class Powerwall3Client:
                     ks = k.strip().lower().decode("ascii", "ignore")
                     if ks in _KEEP_HDRS:
                         hdrs[ks] = v.strip().decode("ascii", "ignore")
+            if wdt_feed:
+                wdt_feed()
 
             if status in (429, 503):
                 raise RateLimitError("HTTP {}".format(status))
@@ -665,7 +769,7 @@ class Powerwall3Client:
             ce = hdrs.get("content-encoding", "").lower()
             cls = hdrs.get("content-length")
             cl = int(cls) if cls and cls.isdigit() else None
-            reader = _ChunkedReader(tls_sock) if "chunked" in te else _LengthReader(tls_sock, cl)
+            reader = _ChunkedReader(rstream) if "chunked" in te else _LengthReader(rstream, cl)
 
             if metrics is not None:
                 if "gzip" in ce:
@@ -712,6 +816,8 @@ class Powerwall3Client:
             else:
                 buf = bytearray()
                 while len(buf) < 512:
+                    if wdt_feed:
+                        wdt_feed()
                     try:
                         c = reader.read(256)
                     except OSError:
@@ -722,6 +828,8 @@ class Powerwall3Client:
                         break
                     buf.extend(c)
                 small_body = bytes(buf)
+        except RequestAborted:
+            raise
         except (OSError, MemoryError) as e:
             raise PowerwallError("{}@{}: {}".format(phase, path, e))
         finally:
@@ -752,10 +860,10 @@ class Powerwall3Client:
 
         return hdrs, small_body
 
-    def _ensure_din(self, wdt_feed=None):
+    def _ensure_din(self, wdt_feed=None, abort_cb=None):
         if self._din:
             return self._din
-        _, body = self._https_request("GET", "/tedapi/din", wdt_feed=wdt_feed)
+        _, body = self._https_request("GET", "/tedapi/din", wdt_feed=wdt_feed, abort_cb=abort_cb)
         din = body.decode("utf-8", "ignore").strip()
         if not din:
             raise PowerwallError("Empty DIN")
@@ -808,11 +916,11 @@ class Powerwall3Client:
         gc.collect()
         return out
 
-    def poll_components(self, wdt_feed=None):
+    def poll_components(self, wdt_feed=None, abort_cb=None):
         if self.host == "192.168.91.1" and not (self._comp_slice or self.components_payload):
             raise PowerwallError("Upload tedapi.bin")
 
-        din = self._ensure_din(wdt_feed=wdt_feed)
+        din = self._ensure_din(wdt_feed=wdt_feed, abort_cb=abort_cb)
         parts = build_tedapi_query_parts(
             din, self.components_query_text, self.components_query_sig,
             self.components_query_vars, self.components_payload, self._comp_slice,
@@ -820,7 +928,8 @@ class Powerwall3Client:
         tmp = _new_components_dict()
         hdrs, _ = self._https_request(
             "POST", "/tedapi/v1", "application/octet-stream",
-            body_parts=parts, metrics=tmp, scanner_fn=_scan_stream_for_components, wdt_feed=wdt_feed,
+            body_parts=parts, metrics=tmp, scanner_fn=_scan_stream_for_components,
+            wdt_feed=wdt_feed, abort_cb=abort_cb,
         )
         parts = None
         if tmp["_seen_signals"] == 0:
